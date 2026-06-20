@@ -12,9 +12,7 @@ use time::Duration;
 
 use crate::bench;
 use crate::containers::MessageSet;
-use crate::trace::{
-    DestinationId, DestinationMapping, MessageId, SourceId, Trace, TraceBuilder, TraceEntry,
-};
+use crate::trace::{DestinationId, MessageId, SourceId, Trace, TraceBuilder, TraceEntry};
 
 /// Compute the relative difference between two message anonymity sets.
 ///
@@ -23,14 +21,6 @@ use crate::trace::{
 /// 2. the number of _shared_ messages (overlap) between the two sets
 fn relative_set_distance(set1: &MessageSet, set2: &MessageSet) -> (usize, usize) {
     set1.distance(set2)
-}
-
-/// Split an anonymity set by the destination of its messages
-fn split_by_destination(
-    set: MessageSet,
-    destination_mapping: &DestinationMapping,
-) -> HashMap<DestinationId, MessageSet> {
-    set.split_by(|message| *destination_mapping.get(&message).unwrap())
 }
 
 /* Currently computes this completely from source perspective:
@@ -92,79 +82,31 @@ fn compute_relationship_anonymity_inner<T: OutputMapper>(
     ))
 }
 
-/// Helper object to merge the "condensed" anonymity sets of a source into a
-/// sequence of destination candidates (or the number thereof).
-struct AnonymitySetMerger {
-    // number of candidate messages per destination after the previous message
-    prev_destination_candidates: Option<HashMap<DestinationId, usize>>,
+/// Per-thread scratch buffers, reused across sources and messages.
+struct Scratch {
+    pool: Vec<MessageSet>,
+    cur: HashMap<DestinationId, MessageSet>,
+    prev: HashMap<DestinationId, MessageSet>,
+    cur_candidates: HashMap<DestinationId, usize>,
+    prev_candidates: HashMap<DestinationId, usize>,
 }
 
-impl AnonymitySetMerger {
-    fn new() -> AnonymitySetMerger {
-        AnonymitySetMerger {
-            prev_destination_candidates: None,
+impl Scratch {
+    fn new() -> Scratch {
+        Scratch {
+            pool: Vec::new(),
+            cur: HashMap::default(),
+            prev: HashMap::default(),
+            cur_candidates: HashMap::default(),
+            prev_candidates: HashMap::default(),
         }
     }
 
-    fn next_anonymity_set(
-        &mut self,
-        source_message: MessageId,
-        destination_anon_sets: &HashMap<DestinationId, (usize, usize)>,
-    ) -> Vec<DestinationId> {
-        // Access the previous message's candidates
-        let prev_destination_candidates = match self.prev_destination_candidates {
-            Some(ref mut x) => x,
-            None => {
-                // For the very first  message of this source), pretent all its destinations
-                // were seen before (so we do not exclude them now), but there was no
-                // candidate messages left. This way, we will just use the first candidate
-                // set as-is.
-                self.prev_destination_candidates.insert(
-                    destination_anon_sets
-                        .keys()
-                        .cloned()
-                        .map(|dest| (dest, 0))
-                        .collect(),
-                )
-            }
-        };
-
-        // number of candidate messages per destination for this source message
-        let mut destination_candidates: HashMap<DestinationId, usize> = HashMap::default();
-
-        for (destination, (added, overlap)) in destination_anon_sets {
-            // calculate the number of candidate messages for this destination
-            let from_previous_message = match prev_destination_candidates.get(&destination) {
-                None => {
-                    // this destination wasn't a candidate previously, so we don't add it
-                    continue;
-                }
-                Some(previous_candidates) => previous_candidates,
-            };
-
-            let candidates = added + min(*from_previous_message, *overlap);
-
-            // For this destination to remain a candidate, it must have at least one message
-            if candidates == 0 {
-                // Do not keep/make this destination a candidate. This means that our source
-                // was sending more messages than the destination potentially received
-                // from this source.
-                continue;
-            }
-
-            // This destination is (still) a candidate for our source after this message.
-            // For the next source_message, reduce our candidate message count by one
-            // because we have "used" or "assigned" one of the messages
-            destination_candidates.insert(destination.clone(), candidates - 1);
+    fn recycle(map: &mut HashMap<DestinationId, MessageSet>, pool: &mut Vec<MessageSet>) {
+        for (_, mut set) in map.drain() {
+            set.clear();
+            pool.push(set);
         }
-
-        // The destination anonymity set after this message is now ready.
-        let result = destination_candidates.keys().cloned().collect();
-
-        // remember the remaining number of message candidates for each destination
-        *prev_destination_candidates = destination_candidates;
-
-        result
     }
 }
 
@@ -237,85 +179,80 @@ fn compute_message_anonymity_sets<T: OutputMapper>(
     let result: HashMap<SourceId, Vec<(MessageId, T::Item)>> = messages_per_source
         .into_par_iter()
         .enumerate()
-        .map(|(source, messages)| {
+        .map_init(Scratch::new, |scratch, (source, messages)| {
             let source = SourceId::new(source as u64);
             let entries = trace.entries_vec();
 
             let mut source_result = Vec::new();
-            let mut last_msg_anonset: Option<HashMap<DestinationId, MessageSet>> = None;
 
-            // helper struct to merge/intersect the anonymity sets over time
-            // (this was previously the "second phase")
-            let mut anonset_intersector = AnonymitySetMerger::new();
+            // reset per-source state, recycling allocations into the pool
+            Scratch::recycle(&mut scratch.cur, &mut scratch.pool);
+            Scratch::recycle(&mut scratch.prev, &mut scratch.pool);
+            scratch.cur_candidates.clear();
+            scratch.prev_candidates.clear();
+            let mut first = true;
 
             for message in messages {
-                // Find the relevant destination messages.
-                // This exploits the fact that the trace entries are sorted by
-                // time of arrival at the destination, so we can carry out fast
-                // range queries.
-                let mut this_msg_anonset = MessageSet::new();
                 let from_time = message.source_timestamp + min_delay;
                 let to_time = message.source_timestamp + max_delay;
 
-                // Find the first relevant index (whose timestamp is _not_ less
-                // than from_time). We use partition_point(...) here instead of
-                // binary_search(...), because the latter would give us only
-                // _some_ matching entry, not necessarily the first one.
+                // first index whose timestamp is not less than from_time
                 let start_index = entries.partition_point(|e| e.destination_timestamp < from_time);
 
+                // trace is globally sorted by arrival == m_id, so each per-dest set stays sorted
+                let cur = &mut scratch.cur;
+                let pool = &mut scratch.pool;
+                Scratch::recycle(cur, pool);
                 for dest_msg in &entries[start_index..] {
                     if dest_msg.destination_timestamp > to_time {
                         break;
                     }
-
-                    this_msg_anonset.insert(dest_msg.m_id);
+                    let dest = *destination_mapping.get(&dest_msg.m_id).unwrap();
+                    cur.entry(dest)
+                        .or_insert_with(|| pool.pop().unwrap_or_default())
+                        .insert(dest_msg.m_id);
                 }
 
-                let this_msg_anonset = split_by_destination(this_msg_anonset, destination_mapping);
-
-                // compute the relative difference (per destination) of the new anonymity set,
-                // from the anonymity set of the last message of that source
-                let relative_difference: HashMap<DestinationId, (usize, usize)> =
-                    match last_msg_anonset {
-                        None => {
-                            // all messages are new
-                            this_msg_anonset
-                                .iter()
-                                .map(|(dest, messages)| (dest.clone(), (messages.len(), 0)))
-                                .collect()
-                        }
-                        Some(previous) => {
-                            // compute the difference per destination.
-                            // Destinations that aren't present anymore are left out (would be (0,0) anyway).
-                            this_msg_anonset
-                                .iter()
-                                .map(|(dest, messages)| {
-                                    (
-                                        dest.clone(),
-                                        match previous.get(&dest) {
-                                            None => (messages.len(), 0),
-                                            Some(previous_messages) => {
-                                                relative_set_distance(previous_messages, messages)
-                                            }
-                                        },
-                                    )
-                                })
-                                .collect()
+                // fold the per-destination delta directly into the candidate counts
+                let cur = &scratch.cur;
+                let prev = &scratch.prev;
+                let prev_candidates = &scratch.prev_candidates;
+                let cur_candidates = &mut scratch.cur_candidates;
+                cur_candidates.clear();
+                for (dest, messages) in cur.iter() {
+                    let from_previous_message = if first {
+                        0
+                    } else {
+                        match prev_candidates.get(dest) {
+                            None => continue,
+                            Some(c) => *c,
                         }
                     };
 
-                // use the aggregated anonymity set delta for computing the next anonymity set (possible destinations)
-                let anonymity_set =
-                    anonset_intersector.next_anonymity_set(message.m_id, &relative_difference);
+                    let (added, overlap) = if first {
+                        (messages.len(), 0)
+                    } else {
+                        match prev.get(dest) {
+                            None => (messages.len(), 0),
+                            Some(previous_messages) => {
+                                relative_set_distance(previous_messages, messages)
+                            }
+                        }
+                    };
 
-                // map the anonymity set to what we want to output
-                let anonymity_set = T::map(anonymity_set);
+                    let candidates = added + min(from_previous_message, overlap);
+                    if candidates == 0 {
+                        continue;
+                    }
+                    cur_candidates.insert(*dest, candidates - 1);
+                }
 
-                // save it as the next result
+                let anonymity_set = T::map(cur_candidates.keys().cloned().collect());
                 source_result.push((message.m_id, anonymity_set));
 
-                // remember the original (but split by destination) anonymity set for next iteration
-                last_msg_anonset = Some(this_msg_anonset);
+                std::mem::swap(&mut scratch.prev, &mut scratch.cur);
+                std::mem::swap(&mut scratch.prev_candidates, &mut scratch.cur_candidates);
+                first = false;
             }
             progress_s.send(true).unwrap();
             (source, source_result)

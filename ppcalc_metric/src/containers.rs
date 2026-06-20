@@ -1,7 +1,4 @@
-use fxhash::FxHashMap as HashMap;
-
 use std::cmp::Ordering;
-use std::hash::Hash;
 
 use super::MessageId;
 
@@ -30,37 +27,10 @@ impl MessageSet {
         self.messages.push(message);
     }
 
-    /// Sort the data if necessary
-    fn sort(&mut self) {
-        if !self.sorted {
-            self.messages.sort_unstable();
-        }
+    /// Empty the set for reuse, keeping the allocated capacity
+    pub(crate) fn clear(&mut self) {
+        self.messages.clear();
         self.sorted = true;
-    }
-
-    /// Convert this into a regular Vec
-    fn into_vec(self) -> Vec<MessageId> {
-        self.messages
-    }
-
-    /// Split by some function into a hash map of grouped valuex
-    pub(crate) fn split_by<G>(self, indicator: impl Fn(&MessageId) -> G) -> HashMap<G, MessageSet>
-    where
-        G: Eq + Hash,
-    {
-        let mut result: HashMap<G, MessageSet> = HashMap::default();
-
-        for val in self.messages {
-            let key = indicator(&val);
-            let entry = result.entry(key).or_default();
-            entry.insert(val);
-        }
-
-        for set in result.values_mut() {
-            set.sort()
-        }
-
-        result
     }
 
     /// Get the number of contained messages
